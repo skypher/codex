@@ -4653,6 +4653,7 @@ pub(crate) async fn run_turn(
     // many turns, from the perspective of the user, it is a single turn.
     let turn_diff_tracker = Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new()));
     let mut server_model_warning_emitted_for_turn = false;
+    let mut emergency_compact_attempted = false;
 
     // `ModelClientSession` is turn-scoped and caches WebSocket + sticky routing state, so we reuse
     // one instance across retries within this turn.
@@ -4818,6 +4819,31 @@ pub(crate) async fn run_turn(
                     break;
                 }
                 continue;
+            }
+            Err(CodexErr::ContextWindowExceeded) => {
+                // The sampling request exceeded the context window.  Instead
+                // of immediately surfacing the error, try to compact the
+                // history and retry.  If compaction also fails we give up.
+                // Only attempt this once to avoid infinite loops.
+                if !emergency_compact_attempted {
+                    emergency_compact_attempted = true;
+                    info!("Sampling hit ContextWindowExceeded; attempting emergency compaction");
+                    if run_auto_compact(
+                        &sess,
+                        &turn_context,
+                        InitialContextInjection::BeforeLastUserMessage,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        continue;
+                    }
+                }
+                let event = EventMsg::Error(
+                    CodexErr::ContextWindowExceeded.to_error_event(None),
+                );
+                sess.send_event(&turn_context, event).await;
+                break;
             }
             Err(CodexErr::TurnAborted) => {
                 // Aborted turn is reported via a different event.

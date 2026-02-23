@@ -187,13 +187,19 @@ async fn run_remote_compact_task_inner_impl(
     // Safety trim: if the compacted history returned by the server is still too
     // large for the context window, drop the oldest items so the next sampling
     // request does not immediately fail with ContextWindowExceeded.
+    // We use 50% of the effective context window as the target because:
+    //   1. The byte-based token estimate can significantly undercount actual tokens.
+    //   2. High/xhigh reasoning effort reserves a large portion of the context
+    //      window for reasoning output tokens, leaving less room for input.
+    //   3. The next turn will add a new user message + system prompt on top.
     if let Some(context_window) = turn_context.model_context_window() {
+        let safety_target = context_window / 2;
         let mut trimmed = 0usize;
         let mut mgr = ContextManager::new();
         mgr.replace(new_history.clone());
         while mgr
             .estimate_token_count_with_base_instructions(&base_instructions)
-            .is_some_and(|est| est > context_window)
+            .is_some_and(|est| est > safety_target)
         {
             if mgr.raw_items().len() <= 1 {
                 break;
