@@ -20,7 +20,6 @@ use codex_protocol::items::ContextCompactionItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ResponseItem;
-use futures::TryFutureExt;
 use tracing::error;
 use tracing::info;
 
@@ -99,37 +98,76 @@ async fn run_remote_compact_task_inner_impl(
         .cloned()
         .collect();
 
-    let prompt = Prompt {
-        input: history.for_prompt(&turn_context.model_info.input_modalities),
-        tools: vec![],
-        parallel_tool_calls: false,
-        base_instructions,
-        personality: turn_context.personality,
-        output_schema: None,
+    // Retry loop: if the compact endpoint returns ContextWindowExceeded, trim
+    // the oldest history items and retry, mirroring the local compaction path.
+    let mut truncated_count = 0usize;
+    let new_history = loop {
+        let prompt = Prompt {
+            input: history.clone().for_prompt(&turn_context.model_info.input_modalities),
+            tools: vec![],
+            parallel_tool_calls: false,
+            base_instructions: base_instructions.clone(),
+            personality: turn_context.personality,
+            output_schema: None,
+        };
+        let input_len = prompt.input.len();
+
+        match sess
+            .services
+            .model_client
+            .compact_conversation_history(
+                &prompt,
+                &turn_context.model_info,
+                &turn_context.otel_manager,
+            )
+            .await
+        {
+            Ok(result) => {
+                if truncated_count > 0 {
+                    info!(
+                        turn_id = %turn_context.sub_id,
+                        truncated_count,
+                        "trimmed oldest history items to fit remote compaction request"
+                    );
+                }
+                break result;
+            }
+            Err(ref err) if matches!(err, CodexErr::ContextWindowExceeded) => {
+                if input_len > 1 {
+                    error!(
+                        "Context window exceeded during remote compaction; removing oldest history item."
+                    );
+                    history.remove_first_item();
+                    truncated_count += 1;
+                    continue;
+                }
+                let total_usage_breakdown = sess.get_total_token_usage_breakdown().await;
+                let compact_request_log_data =
+                    build_compact_request_log_data(&prompt.input, &prompt.base_instructions.text);
+                log_remote_compact_failure(
+                    turn_context,
+                    &compact_request_log_data,
+                    total_usage_breakdown,
+                    err,
+                );
+                return Err(CodexErr::ContextWindowExceeded);
+            }
+            Err(err) => {
+                let total_usage_breakdown = sess.get_total_token_usage_breakdown().await;
+                let compact_request_log_data =
+                    build_compact_request_log_data(&prompt.input, &prompt.base_instructions.text);
+                log_remote_compact_failure(
+                    turn_context,
+                    &compact_request_log_data,
+                    total_usage_breakdown,
+                    &err,
+                );
+                return Err(err);
+            }
+        }
     };
 
-    let mut new_history = sess
-        .services
-        .model_client
-        .compact_conversation_history(
-            &prompt,
-            &turn_context.model_info,
-            &turn_context.otel_manager,
-        )
-        .or_else(|err| async {
-            let total_usage_breakdown = sess.get_total_token_usage_breakdown().await;
-            let compact_request_log_data =
-                build_compact_request_log_data(&prompt.input, &prompt.base_instructions.text);
-            log_remote_compact_failure(
-                turn_context,
-                &compact_request_log_data,
-                total_usage_breakdown,
-                &err,
-            );
-            Err(err)
-        })
-        .await?;
-    new_history = process_compacted_history(
+    let mut new_history = process_compacted_history(
         sess.as_ref(),
         turn_context.as_ref(),
         new_history,
@@ -145,6 +183,34 @@ async fn run_remote_compact_task_inner_impl(
     if !ghost_snapshots.is_empty() {
         new_history.extend(ghost_snapshots);
     }
+
+    // Safety trim: if the compacted history returned by the server is still too
+    // large for the context window, drop the oldest items so the next sampling
+    // request does not immediately fail with ContextWindowExceeded.
+    if let Some(context_window) = turn_context.model_context_window() {
+        let mut trimmed = 0usize;
+        let mut mgr = ContextManager::new();
+        mgr.replace(new_history.clone());
+        while mgr
+            .estimate_token_count_with_base_instructions(&base_instructions)
+            .is_some_and(|est| est > context_window)
+        {
+            if mgr.raw_items().len() <= 1 {
+                break;
+            }
+            mgr.remove_first_item();
+            trimmed += 1;
+        }
+        if trimmed > 0 {
+            new_history = mgr.raw_items().to_vec();
+            info!(
+                turn_id = %turn_context.sub_id,
+                trimmed,
+                "post-compaction safety trim: dropped oldest items so history fits context window"
+            );
+        }
+    }
+
     let reference_context_item = match initial_context_injection {
         InitialContextInjection::DoNotInject => None,
         InitialContextInjection::BeforeLastUserMessage => Some(turn_context.to_turn_context_item()),

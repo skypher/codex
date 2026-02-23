@@ -38,10 +38,21 @@ impl<T: HttpTransport, A: AuthProvider> CompactClient<T, A> {
         body: serde_json::Value,
         extra_headers: HeaderMap,
     ) -> Result<Vec<ResponseItem>, ApiError> {
-        let resp = self
+        let resp = match self
             .session
             .execute(Method::POST, Self::path(), extra_headers, Some(body))
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(ApiError::Transport(codex_client::TransportError::Http { body, .. }))
+                if body
+                    .as_deref()
+                    .is_some_and(|b| b.contains("context_length_exceeded")) =>
+            {
+                return Err(ApiError::ContextWindowExceeded);
+            }
+            Err(e) => return Err(e),
+        };
         let parsed: CompactHistoryResponse =
             serde_json::from_slice(&resp.body).map_err(|e| ApiError::Stream(e.to_string()))?;
         Ok(parsed.output)
